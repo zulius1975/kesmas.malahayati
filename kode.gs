@@ -4,6 +4,7 @@ const EXAM_CATEGORIES = ['UTS', 'UAS', 'QUIZ', 'PENUGASAN'];
 const QUESTION_FORMATS = ['PGS', 'PGK', 'PKKS', 'ESSAY'];
 const GROUP_SHEET_NAME = 'KELOMPOK_TUGAS';
 const ESSAY_SHEET_NAME = 'JAWABAN_ESSAY';
+const SOAL_BLUEPRINT_SHEET_NAME = 'PENGATURAN_SOAL_UJIAN';
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.action) {
@@ -41,7 +42,9 @@ function handleApiRequest(action, args) {
     loginUser: (a) => loginUser(a[0], a[1]),
     saveStudentAssignmentGroup: (a) => saveStudentAssignmentGroup(a[0]),
     validateExamAccess: (a) => validateExamAccess(a[0], a[1], a[2], a[3]),
-    recordViolation: (a) => recordViolation(a[0], a[1], a[2], a[3], a[4]),
+    recordViolation: (a) => recordViolation(a[0], a[1], a[2], a[3], a[4], a[5]),
+    getExamSoalBlueprints: () => getExamSoalBlueprints(),
+    saveExamSoalBlueprint: (a) => saveExamSoalBlueprint(a[0]),
     submitExam: (a) => submitExam(a[0]),
     getAdminDashboardData: () => getAdminDashboardData(),
     saveEssayGradeByAdmin: (a) => saveEssayGradeByAdmin(a[0]),
@@ -105,7 +108,7 @@ function getLogoSources() {
 
 // Helper: Menemukan baris header secara otomatis (mendukung header di baris 1 maupun baris 4)
 function getHeaderRowIndex(data) {
-  const knownHeaders = ['NPM', 'KODE_MK', 'ID_SOAL', 'ID_JADWAL', 'TIMESTAMP', 'KEY', 'NAMA_KELOMPOK'];
+  const knownHeaders = ['NPM', 'KODE_MK', 'ID_SOAL', 'ID_JADWAL', 'TIMESTAMP', 'KEY', 'NAMA_KELOMPOK', 'BLUEPRINT_KEY'];
   for (let i = 0; i < Math.min(data.length, 10); i++) {
     const rowStr = data[i].map(cell => String(cell).trim().toUpperCase());
     if (knownHeaders.some(h => rowStr.includes(h))) {
@@ -256,6 +259,111 @@ function getOrCreateEssaySheet() {
     ]);
   }
   return sheet;
+}
+
+// Helper: Memastikan sheet PENGATURAN_SOAL_UJIAN tersedia
+function getOrCreateSoalBlueprintSheet() {
+  let sheet = SS.getSheetByName(SOAL_BLUEPRINT_SHEET_NAME);
+  if (!sheet) {
+    sheet = SS.insertSheet(SOAL_BLUEPRINT_SHEET_NAME);
+    sheet.appendRow([
+      'BLUEPRINT_KEY', 'KODE_MK', 'JENIS_UJIAN', 'MODE', 'JUMLAH_SOAL', 'SELECTED_IDS', 'UPDATED_AT'
+    ]);
+  }
+  return sheet;
+}
+
+function getExamSoalBlueprints() {
+  const rows = getSheetData(SOAL_BLUEPRINT_SHEET_NAME);
+  const mapObj = {};
+  rows.forEach(r => {
+    const mk = String(r.KODE_MK || '').trim().toUpperCase();
+    const jns = String(r.JENIS_UJIAN || '').trim().toUpperCase();
+    const key = String(r.BLUEPRINT_KEY || '').trim().toUpperCase() || (mk && jns ? `${mk}__${jns}` : '');
+    if (!key) return;
+    let selectedIds = [];
+    try {
+      const parsed = JSON.parse(String(r.SELECTED_IDS || '[]'));
+      if (Array.isArray(parsed)) selectedIds = parsed.map(x => String(x).trim()).filter(Boolean);
+    } catch (_e) {
+      selectedIds = String(r.SELECTED_IDS || '').split(',').map(x => x.trim()).filter(Boolean);
+    }
+    const rawMode = String(r.MODE || 'ALL').trim().toUpperCase();
+    const mode = ['ALL', 'SELECTED', 'RANDOM_N'].includes(rawMode) ? rawMode : 'ALL';
+    mapObj[key] = {
+      mode: mode,
+      count: Math.max(0, Number(r.JUMLAH_SOAL) || 0),
+      selectedIds: selectedIds
+    };
+  });
+  return mapObj;
+}
+
+function saveExamSoalBlueprint(payload) {
+  const { kodeMk, jenisUjian, mode, count, selectedIds } = payload || {};
+  const cleanMk = String(kodeMk || '').trim().toUpperCase();
+  const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
+    ? String(jenisUjian).trim().toUpperCase()
+    : 'UTS';
+  if (!cleanMk) {
+    throw new Error('Kode mata kuliah wajib diisi.');
+  }
+
+  const rawMode = String(mode || 'ALL').trim().toUpperCase();
+  const safeMode = ['ALL', 'SELECTED', 'RANDOM_N'].includes(rawMode) ? rawMode : 'ALL';
+  const safeCount = Math.max(0, Math.floor(Number(count) || 0));
+  const safeIds = Array.isArray(selectedIds) ? [...new Set(selectedIds.map(x => String(x).trim()).filter(Boolean))] : [];
+  const bpKey = `${cleanMk}__${cleanJenis}`;
+
+  const sheet = getOrCreateSoalBlueprintSheet();
+  const data = sheet.getDataRange().getValues();
+  const headerIdx = getHeaderRowIndex(data);
+  const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+  const updatedAt = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+  const rowValues = [bpKey, cleanMk, cleanJenis, safeMode, safeCount, JSON.stringify(safeIds), updatedAt];
+
+  let matchedRow = -1;
+  for (let r = headerIdx + 1; r < data.length; r++) {
+    const rKey = String(data[r][0] || '').trim().toUpperCase();
+    const rMk = String(data[r][1] || '').trim().toUpperCase();
+    const rJns = String(data[r][2] || '').trim().toUpperCase();
+    if (rKey === bpKey || (rMk === cleanMk && rJns === cleanJenis)) {
+      matchedRow = r + 1;
+      break;
+    }
+  }
+
+  if (matchedRow > 0) {
+    sheet.getRange(matchedRow, 1, 1, rowValues.length).setValues([rowValues]);
+  } else {
+    sheet.appendRow(rowValues);
+  }
+
+  return {
+    status: 'success',
+    blueprints: getExamSoalBlueprints()
+  };
+}
+
+function applySoalBlueprintServer(soalList, kodeMk, jenisUjian) {
+  const cleanMk = String(kodeMk || '').trim().toUpperCase();
+  const cleanJenis = String(jenisUjian || '').trim().toUpperCase();
+  const blueprints = getExamSoalBlueprints();
+  const bp = blueprints[`${cleanMk}__${cleanJenis}`];
+  if (!bp || bp.mode === 'ALL') return soalList;
+
+  if (bp.mode === 'SELECTED' && Array.isArray(bp.selectedIds) && bp.selectedIds.length > 0) {
+    const idSet = new Set(bp.selectedIds.map(id => String(id).trim()));
+    const picked = soalList.filter(q => idSet.has(String(q.ID_SOAL || '').trim()));
+    return picked.length > 0 ? picked : soalList;
+  }
+
+  if (bp.mode === 'RANDOM_N' && Number(bp.count) > 0) {
+    const n = Math.min(soalList.length, Math.max(1, Number(bp.count)));
+    return shuffleArray(soalList).slice(0, n);
+  }
+
+  return soalList;
 }
 
 // Helper: Membaca sheet menjadi array of objects yang aman diserialisasi ke HTML/JSON
@@ -529,7 +637,8 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
   const specificSoal = cleanJenis
     ? allSoalMk.filter(s => String(s.KATEGORI_UJIAN || 'UTS').trim().toUpperCase() === cleanJenis)
     : allSoalMk;
-  const soalRaw = specificSoal.length > 0 ? specificSoal : allSoalMk;
+  const soalCategoryFiltered = specificSoal.length > 0 ? specificSoal : allSoalMk;
+  const soalRaw = applySoalBlueprintServer(soalCategoryFiltered, cleanMk, cleanJenis || 'UTS');
 
   const shuffledSoal = shuffleArray(soalRaw).map(s => {
     const jenisUpper = String(s.JENIS_SOAL).trim().toUpperCase();
@@ -577,14 +686,16 @@ function shuffleArray(array) {
 }
 
 // 3. CATAT PELANGGARAN & BLOKIR OTOMATIS PER MATA KULIAH
-function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran) {
+function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOverride) {
   const sheetPel = SS.getSheetByName('PELANGGARAN');
   const sheetMhs = SS.getSheetByName('MAHASISWA');
   const mhsData = getSheetData('MAHASISWA');
   const mhs = mhsData.find(m => String(m.NPM).trim() === String(npm).trim());
 
   const cleanMk = parseMkAndCategory(kodeMk, '').kodeMk;
-  const maxBlokir = getMaxBlokirSetting();
+  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 1)
+    ? Math.floor(Number(maxBlokirOverride))
+    : getMaxBlokirSetting();
   const prevStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir);
   const count = prevStatus.count + 1;
   const isBlocked = count > maxBlokir;
@@ -722,7 +833,8 @@ function getAdminDashboardData() {
     pelanggaran: getSheetData('PELANGGARAN'),
     pengaturan: getSheetData('PENGATURAN'),
     kelompokTugas: getSheetData(GROUP_SHEET_NAME),
-    jawabanEssay: getSheetData(ESSAY_SHEET_NAME)
+    jawabanEssay: getSheetData(ESSAY_SHEET_NAME),
+    soalBlueprints: getExamSoalBlueprints()
   };
 }
 
