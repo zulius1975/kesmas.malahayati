@@ -97,7 +97,7 @@ function handleApiRequest(action, args) {
     deleteAssignmentSubmissionData: (a) => deleteAssignmentSubmissionData(a[0], a[1], a[2]),
     deleteStudentAssignmentSubmission: (a) => deleteStudentAssignmentSubmission(a[0], a[1]),
     validateExamAccess: (a) => validateExamAccess(a[0], a[1], a[2], a[3]),
-    recordViolation: (a) => recordViolation(a[0], a[1], a[2], a[3], a[4], a[5]),
+    recordViolation: (a) => recordViolation(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
     getExamSoalBlueprints: () => getExamSoalBlueprints(),
     saveExamSoalBlueprint: (a) => saveExamSoalBlueprint(a[0]),
     submitExam: (a) => submitExam(a[0]),
@@ -124,7 +124,7 @@ function handleApiRequest(action, args) {
     deleteJadwal: (a) => deleteJadwal(a[0]),
     deleteHasil: (a) => deleteHasil(a[0], a[1], a[2], a[3]),
     clearPelanggaran: () => clearPelanggaran(),
-    updatePengaturan: (a) => updatePengaturan(a[0], a[1], a[2], a[3], a[4])
+    updatePengaturan: (a) => updatePengaturan(a[0], a[1], a[2], a[3], a[4], a[5])
   };
 
   if (!allowedFunctions[action]) {
@@ -208,7 +208,18 @@ function getHeaderRowIndex(data) {
   return 0;
 }
 
-// Helper: Mengambil batas maksimal blokir dari sheet PENGATURAN (default 5)
+// Helper: Mengambil batas pelanggaran per unit blokir dari sheet PENGATURAN (default 5: 5 pelanggaran = 1 blokir)
+function getBatasPelanggaranSetting(settingsList) {
+  const settings = settingsList || getSheetData('PENGATURAN');
+  const rawVal = settings.find(s => {
+    const k = String(s.KEY || '').trim().toUpperCase();
+    return k === 'BATAS_PELANGGARAN' || k === 'PELANGGARAN_PER_BLOKIR';
+  })?.VALUE;
+  const parsed = Number(rawVal);
+  return (!Number.isNaN(parsed) && parsed >= 1) ? Math.floor(parsed) : 5;
+}
+
+// Helper: Mengambil batas maksimal jumlah blokir dari sheet PENGATURAN (default 5)
 function getMaxBlokirSetting(settingsList) {
   const settings = settingsList || getSheetData('PENGATURAN');
   const rawVal = settings.find(s => String(s.KEY || '').trim().toUpperCase() === 'MAX_BLOKIR')?.VALUE;
@@ -216,13 +227,23 @@ function getMaxBlokirSetting(settingsList) {
   return (!Number.isNaN(parsed) && parsed >= 0) ? Math.floor(parsed) : 5;
 }
 
-// Helper: Menghitung jumlah pelanggaran & status blokir mahasiswa per mata kuliah
-function getSubjectViolationStatus(npm, kodeMk, maxBlokirOverride, pelanggaranList) {
+// Helper: Menghitung jumlah pelanggaran, akumulasi blokir, & status blokir mahasiswa per mata kuliah
+// Aturan: batasPelanggaran (default 5) kali pelanggaran dihitung sebagai 1 blokir; blokir terjadi jika blockCount > maxBlokir
+function getSubjectViolationStatus(npm, kodeMk, maxBlokirOverride, pelanggaranList, batasPelanggaranOverride) {
   const cleanNpm = String(npm || '').trim();
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
-  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null)
-    ? Number(maxBlokirOverride)
-    : getMaxBlokirSetting();
+  const settings = (!maxBlokirOverride && maxBlokirOverride !== 0) || (!batasPelanggaranOverride && batasPelanggaranOverride !== 0)
+    ? getSheetData('PENGATURAN')
+    : null;
+
+  const batasPelanggaran = (batasPelanggaranOverride !== undefined && batasPelanggaranOverride !== null && !Number.isNaN(Number(batasPelanggaranOverride)) && Number(batasPelanggaranOverride) >= 1)
+    ? Math.floor(Number(batasPelanggaranOverride))
+    : getBatasPelanggaranSetting(settings);
+
+  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 0)
+    ? Math.floor(Number(maxBlokirOverride))
+    : getMaxBlokirSetting(settings);
+
   const list = pelanggaranList || getSheetData('PELANGGARAN');
 
   const count = list.filter(p => {
@@ -231,11 +252,23 @@ function getSubjectViolationStatus(npm, kodeMk, maxBlokirOverride, pelanggaranLi
     return pNpm === cleanNpm && pMk === cleanMk;
   }).length;
 
+  const blockCount = Math.floor(count / batasPelanggaran);
+  const currentCycleViolations = count % batasPelanggaran;
+  const violationsToNextBlock = currentCycleViolations === 0 ? batasPelanggaran : (batasPelanggaran - currentCycleViolations);
+  const isBlocked = blockCount > maxBlokir;
+  const remainingBlocks = Math.max(0, maxBlokir - blockCount);
+  const remainingChances = Math.max(0, ((maxBlokir + 1) * batasPelanggaran) - count);
+
   return {
     count: count,
+    batasPelanggaran: batasPelanggaran,
+    blockCount: blockCount,
+    currentCycleViolations: currentCycleViolations,
+    violationsToNextBlock: violationsToNextBlock,
     maxBlokir: maxBlokir,
-    isBlocked: count > maxBlokir,
-    remainingChances: Math.max(0, maxBlokir - count)
+    isBlocked: isBlocked,
+    remainingBlocks: remainingBlocks,
+    remainingChances: remainingChances
   };
 }
 
@@ -1032,6 +1065,7 @@ function loginUser(username, password) {
   const settings = getSheetData('PENGATURAN');
   const adminUser = String(settings.find(s => s.KEY === 'ADMIN_USER')?.VALUE || 'admin').trim();
   const adminPass = String(settings.find(s => s.KEY === 'ADMIN_PASS')?.VALUE || 'Alf@ndi1975').trim();
+  const batasPelanggaran = getBatasPelanggaranSetting(settings);
   const maxBlokir = getMaxBlokirSetting(settings);
 
   if (String(username || '').trim() === adminUser && String(password || '').trim() === adminPass) {
@@ -1055,7 +1089,7 @@ function loginUser(username, password) {
   const blockedSubjects = [];
   mkList.forEach(mk => {
     const cleanMk = String(mk.KODE_MK || '').trim().toUpperCase();
-    const st = getSubjectViolationStatus(mhs.NPM, cleanMk, maxBlokir, pelanggaranList);
+    const st = getSubjectViolationStatus(mhs.NPM, cleanMk, maxBlokir, pelanggaranList, batasPelanggaran);
     subjectViolations[cleanMk] = st;
     if (st.isBlocked) {
       blockedSubjects.push(cleanMk);
@@ -1076,6 +1110,7 @@ function loginUser(username, password) {
     classPeers: peersInClass,
     existingGroups: existingGroups,
     assignmentSubmissions: assignmentSubmissions,
+    batasPelanggaran: batasPelanggaran,
     maxBlokir: maxBlokir,
     subjectViolations: subjectViolations,
     blockedSubjects: blockedSubjects
@@ -1160,9 +1195,12 @@ function saveStudentAssignmentGroup(payload) {
 }
 
 // 2. VALIDASI TOKEN, BLOKIR PER MATA KULIAH, RIWAYAT UJIAN & JADWAL WAKTU
+// Catatan: Bila disetting blokir 5 kali (maxBlokir = 5), mahasiswa diizinkan mengikuti ujian yang sama kembali
+// dan nilai yang dipakai di sheet HASIL adalah nilai yang terakhir (diperbarui/ditimpa).
 function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
   const settings = getSheetData('PENGATURAN');
   const validToken = String(settings.find(s => s.KEY === 'TOKEN_UJIAN')?.VALUE || '').trim();
+  const batasPelanggaran = getBatasPelanggaranSetting(settings);
   const maxBlokir = getMaxBlokirSetting(settings);
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
   const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjianInput || '').trim().toUpperCase())
@@ -1174,29 +1212,33 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
     return { status: 'error', message: 'Kode Token Ujian tidak valid!' };
   }
 
-  const violationStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir);
+  const violationStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
   if (!bypassTimeLimit && violationStatus.isBlocked) {
     return {
       status: 'blocked',
-      message: `Akses ujian mata kuliah ${cleanMk} diblokir karena pelanggaran Anda (${violationStatus.count} kali) telah melebihi batas maksimal (${maxBlokir} kali). Anda tetap dapat mengikuti ujian pada mata kuliah lain.`
+      message: `Akses ujian mata kuliah ${cleanMk} diblokir karena akumulasi blokir Anda (${violationStatus.blockCount} blokir dari ${violationStatus.count} pelanggaran; ${batasPelanggaran} pelanggaran = 1 blokir) telah melebihi batas maksimal blokir (${maxBlokir} kali). Anda tetap dapat mengikuti ujian pada mata kuliah lain.`
     };
   }
 
-  const hasilList = getSheetData('HASIL');
-  const sudahUjian = hasilList.some(h => {
-    if (String(h.NPM).trim() !== String(npm).trim()) return false;
-    const parsed = parseMkAndCategory(h.KODE_MK, h.JENIS_UJIAN);
-    if (parsed.kodeMk !== cleanMk) return false;
-    if (!cleanJenis) return true;
-    const histCat = parsed.kategori || 'UTS';
-    return histCat === cleanJenis;
-  });
+  // Jika maxBlokir >= 5, mahasiswa diperbolehkan mengikuti ujian yang sama kembali dan nilai yang dipakai adalah nilai terakhir
+  const allowRetakeWhenMaxBlock5 = maxBlokir >= 5;
+  if (!allowRetakeWhenMaxBlock5) {
+    const hasilList = getSheetData('HASIL');
+    const sudahUjian = hasilList.some(h => {
+      if (String(h.NPM).trim() !== String(npm).trim()) return false;
+      const parsed = parseMkAndCategory(h.KODE_MK, h.JENIS_UJIAN);
+      if (parsed.kodeMk !== cleanMk) return false;
+      if (!cleanJenis) return true;
+      const histCat = parsed.kategori || 'UTS';
+      return histCat === cleanJenis;
+    });
 
-  if (sudahUjian) {
-    return {
-      status: 'already_taken',
-      message: `Anda Tidak Diperkenankan Mengikuti ${cleanJenis || 'Ujian'} pada Mata Kuliah yang sama Dua Kali.`
-    };
+    if (sudahUjian) {
+      return {
+        status: 'already_taken',
+        message: `Anda Tidak Diperkenankan Mengikuti ${cleanJenis || 'Ujian'} pada Mata Kuliah yang sama Dua Kali.`
+      };
+    }
   }
 
   const mhs = getSheetData('MAHASISWA').find(m => String(m.NPM).trim() === String(npm).trim());
@@ -1293,7 +1335,10 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
     remainingSeconds: remainingSeconds,
     infoWaktu: infoWaktu,
     currentViolationCount: violationStatus.count,
-    maxBlokir: maxBlokir
+    currentBlockCount: violationStatus.blockCount,
+    batasPelanggaran: batasPelanggaran,
+    maxBlokir: maxBlokir,
+    allowRetake: allowRetakeWhenMaxBlock5
   };
 }
 
@@ -1306,20 +1351,28 @@ function shuffleArray(array) {
   return arr;
 }
 
-// 3. CATAT PELANGGARAN & BLOKIR OTOMATIS PER MATA KULIAH
-function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOverride) {
+// 3. CATAT PELANGGARAN (BATAS PELANGGARAN = 1 BLOKIR) & BLOKIR OTOMATIS PER MATA KULIAH
+function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOverride, batasPelanggaranOverride) {
   const sheetPel = SS.getSheetByName('PELANGGARAN');
   const sheetMhs = SS.getSheetByName('MAHASISWA');
   const mhsData = getSheetData('MAHASISWA');
   const mhs = mhsData.find(m => String(m.NPM).trim() === String(npm).trim());
 
   const cleanMk = parseMkAndCategory(kodeMk, '').kodeMk;
-  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 1)
+  const settings = getSheetData('PENGATURAN');
+
+  const batasPelanggaran = (batasPelanggaranOverride !== undefined && batasPelanggaranOverride !== null && !Number.isNaN(Number(batasPelanggaranOverride)) && Number(batasPelanggaranOverride) >= 1)
+    ? Math.floor(Number(batasPelanggaranOverride))
+    : getBatasPelanggaranSetting(settings);
+
+  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 0)
     ? Math.floor(Number(maxBlokirOverride))
-    : getMaxBlokirSetting();
-  const prevStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir);
+    : getMaxBlokirSetting(settings);
+
+  const prevStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
   const count = prevStatus.count + 1;
-  const isBlocked = count > maxBlokir;
+  const blockCount = Math.floor(count / batasPelanggaran);
+  const isBlocked = blockCount > maxBlokir;
 
   const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
   const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
@@ -1333,6 +1386,8 @@ function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOv
 
   return {
     count: count,
+    batasPelanggaran: batasPelanggaran,
+    blockCount: blockCount,
     maxBlokir: maxBlokir,
     blocked: isBlocked,
     kodeMk: cleanMk
@@ -1340,6 +1395,7 @@ function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOv
 }
 
 // 4. SUBMIT JAWABAN & HITUNG SKOR OTOMATIS (TANPA BATASAN WAKTU PENGIRIMAN)
+// Bila maxBlokir >= 5, nilai yang dipakai pada sheet HASIL adalah nilai terakhir (memperbarui baris hasil sebelumnya jika ada)
 function submitExam(payload) {
   const { npm, nama, kelas, kodeMk, jenisUjian, answers, pelanggaranCount, isBlocked } = payload || {};
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
@@ -1355,6 +1411,7 @@ function submitExam(payload) {
 
   const settings = getSheetData('PENGATURAN');
   const kkm = Number(settings.find(s => s.KEY === 'KKM')?.VALUE || 70);
+  const batasPelanggaran = getBatasPelanggaranSetting(settings);
   const maxBlokir = getMaxBlokirSetting(settings);
 
   let totalScore = 0;
@@ -1403,17 +1460,37 @@ function submitExam(payload) {
 
   if (essayItems.length > 0) {
     const essaySheet = getOrCreateEssaySheet();
+    const eData = essaySheet.getDataRange().getValues();
+    const eHeaderIdx = getHeaderRowIndex(eData);
+    const eHeaders = eData[eHeaderIdx].map(h => String(h).trim().toUpperCase());
+    const eNpmCol = eHeaders.indexOf('NPM');
+    const eMkCol = eHeaders.indexOf('KODE_MK');
+    const eJnsCol = eHeaders.indexOf('JENIS_UJIAN');
+    const targetJns = cleanJenis || 'UTS';
+
+    if (maxBlokir >= 5) {
+      for (let r = eData.length - 1; r >= eHeaderIdx + 1; r--) {
+        const rNpm = eNpmCol >= 0 ? String(eData[r][eNpmCol] || '').trim() : '';
+        const rMk = eMkCol >= 0 ? String(eData[r][eMkCol] || '').trim().toUpperCase() : '';
+        const rJns = eJnsCol >= 0 ? String(eData[r][eJnsCol] || '').trim().toUpperCase() : 'UTS';
+        if (rNpm === String(npm).trim() && rMk === cleanMk && rJns === targetJns) {
+          essaySheet.deleteRow(r + 1);
+        }
+      }
+    }
+
     essayItems.forEach(item => {
       essaySheet.appendRow([
-        timestamp, npm, nama, kelas, cleanMk, cleanJenis || 'UTS',
+        timestamp, npm, nama, kelas, cleanMk, targetJns,
         item.idSoal, item.pertanyaan, item.jawaban, '', 'MENUNGGU_NILAI_ADMIN'
       ]);
     });
   }
 
-  const subjectStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir);
+  const subjectStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
   const actualPelanggaranMk = Math.max(Number(pelanggaranCount) || 0, subjectStatus.count);
-  const blockedOnSubject = Boolean(isBlocked) || (actualPelanggaranMk > maxBlokir);
+  const actualBlockCount = Math.floor(actualPelanggaranMk / batasPelanggaran);
+  const blockedOnSubject = Boolean(isBlocked) || (actualBlockCount > maxBlokir);
 
   const hasObjective = maxPossibleScore > 0;
   const finalNilai = hasObjective ? Math.round((totalScore / maxPossibleScore) * 100) : 0;
@@ -1421,9 +1498,36 @@ function submitExam(payload) {
     ? 'MENUNGGU_ESSAY'
     : (finalNilai >= kkm ? 'LULUS' : 'REMEDIAL');
 
-  SS.getSheetByName('HASIL').appendRow([
+  const sheetHasil = SS.getSheetByName('HASIL');
+  const hasilRowValues = [
     timestamp, npm, nama, kelas, mkLabelHasil, finalNilai, statusLulus, actualPelanggaranMk
-  ]);
+  ];
+
+  // Bila batas blokir disetting 5 kali (maxBlokir >= 5), nilai yang dipakai adalah nilai yang terakhir
+  if (maxBlokir >= 5 && sheetHasil) {
+    const hData = sheetHasil.getDataRange().getValues();
+    const hHeaderIdx = getHeaderRowIndex(hData);
+    let existingRow = -1;
+    for (let r = hData.length - 1; r >= hHeaderIdx + 1; r--) {
+      const rNpm = String(hData[r][1] || '').trim();
+      const parsedRowMk = parseMkAndCategory(hData[r][4], '');
+      const rMk = String(hData[r][4] || '').trim().toUpperCase();
+      const sameSubject = parsedRowMk.kodeMk === cleanMk || rMk === cleanMk;
+      const sameCategory = !cleanJenis || (parsedRowMk.kategori || 'UTS') === cleanJenis;
+      if (rNpm === String(npm).trim() && sameSubject && sameCategory) {
+        existingRow = r + 1;
+        break;
+      }
+    }
+
+    if (existingRow > 0) {
+      sheetHasil.getRange(existingRow, 1, 1, 8).setValues([hasilRowValues]);
+    } else {
+      sheetHasil.appendRow(hasilRowValues);
+    }
+  } else {
+    sheetHasil.appendRow(hasilRowValues);
+  }
 
   const mhs = getSheetData('MAHASISWA').find(m => String(m.NPM).trim() === String(npm).trim());
   if (mhs) {
@@ -1439,7 +1543,10 @@ function submitExam(payload) {
     hasPendingEssay: essayItems.length > 0,
     blockedOnSubject: blockedOnSubject,
     pelanggaranCount: actualPelanggaranMk,
-    maxBlokir: maxBlokir
+    blockCount: actualBlockCount,
+    batasPelanggaran: batasPelanggaran,
+    maxBlokir: maxBlokir,
+    usedLatestScore: maxBlokir >= 5
   };
 }
 
@@ -2004,21 +2111,28 @@ function clearPelanggaran() {
   return getAdminDashboardData();
 }
 
-// CRUD Pengaturan
-function updatePengaturan(adminUser, adminPass, tokenUjian, kkm, maxBlokir) {
+// CRUD Pengaturan (mendukung BATAS_PELANGGARAN terpisah dari MAX_BLOKIR)
+function updatePengaturan(adminUser, adminPass, tokenUjian, kkm, maxBlokir, batasPelanggaran) {
   const sheet = SS.getSheetByName('PENGATURAN');
   const data = sheet.getDataRange().getValues();
   const headerIdx = getHeaderRowIndex(data);
+  const currentSettings = getSheetData('PENGATURAN');
+
   const parsedMaxBlokir = (maxBlokir !== undefined && maxBlokir !== null && maxBlokir !== '' && !Number.isNaN(Number(maxBlokir)))
     ? Math.max(0, Math.floor(Number(maxBlokir)))
-    : getMaxBlokirSetting();
+    : getMaxBlokirSetting(currentSettings);
+
+  const parsedBatasPelanggaran = (batasPelanggaran !== undefined && batasPelanggaran !== null && batasPelanggaran !== '' && !Number.isNaN(Number(batasPelanggaran)))
+    ? Math.max(1, Math.floor(Number(batasPelanggaran)))
+    : getBatasPelanggaranSetting(currentSettings);
 
   const updates = {
     ADMIN_USER: String(adminUser || '').trim(),
     ADMIN_PASS: String(adminPass || '').trim(),
     TOKEN_UJIAN: String(tokenUjian || '').trim().toUpperCase(),
     KKM: Number(kkm) || 70,
-    MAX_BLOKIR: parsedMaxBlokir
+    MAX_BLOKIR: parsedMaxBlokir,
+    BATAS_PELANGGARAN: parsedBatasPelanggaran
   };
 
   const foundKeys = {};
@@ -2032,6 +2146,9 @@ function updatePengaturan(adminUser, adminPass, tokenUjian, kkm, maxBlokir) {
 
   if (!foundKeys.MAX_BLOKIR) {
     sheet.appendRow(['MAX_BLOKIR', updates.MAX_BLOKIR]);
+  }
+  if (!foundKeys.BATAS_PELANGGARAN) {
+    sheet.appendRow(['BATAS_PELANGGARAN', updates.BATAS_PELANGGARAN]);
   }
 
   return getAdminDashboardData();
