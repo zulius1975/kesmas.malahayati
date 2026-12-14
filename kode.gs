@@ -322,15 +322,16 @@ function getOrCreateAssignmentFolder(kodeMk) {
   return subFolders.hasNext() ? subFolders.next() : rootFolder.createFolder(cleanMk);
 }
 
-// Endpoint: Mahasiswa mengunggah dokumen hasil penugasan (Pribadi / Kelompok) ke Google Drive
+// Endpoint: Mahasiswa mengunggah dokumen hasil penugasan (Pribadi / Kelompok) ke Google Drive tanpa batasan waktu
 function uploadAssignmentDocument(payload) {
   const {
-    tipeTugas, kodeMk, kelas, namaKelompok,
+    tipeTugas, jenisTugas, kodeMk, kelas, namaKelompok,
     npm, nama, memberNpms,
     fileName, mimeType, base64Data, catatanMahasiswa
   } = payload || {};
 
-  const cleanTipe = String(tipeTugas || 'PRIBADI').trim().toUpperCase() === 'KELOMPOK' ? 'KELOMPOK' : 'PRIBADI';
+  const rawTipe = String(tipeTugas || jenisTugas || 'PRIBADI').trim().toUpperCase();
+  const cleanTipe = rawTipe === 'KELOMPOK' ? 'KELOMPOK' : 'PRIBADI';
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
   const cleanKelas = String(kelas || '-').trim().toUpperCase();
   const cleanGroup = cleanTipe === 'KELOMPOK' ? String(namaKelompok || '').trim().toUpperCase() : '';
@@ -889,7 +890,7 @@ function loginUser(username, password) {
   };
 }
 
-// Endpoint: Menyimpan pilihan kelompok & anggota penugasan mahasiswa
+// Endpoint: Menyimpan pilihan kelompok & anggota penugasan mahasiswa tanpa batasan waktu
 function saveStudentAssignmentGroup(payload) {
   const { kodeMk, kelas, namaKelompok, ketuaNpm, ketuaNama, members } = payload || {};
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
@@ -975,13 +976,14 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
   const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjianInput || '').trim().toUpperCase())
     ? String(jenisUjianInput).trim().toUpperCase()
     : '';
+  const bypassTimeLimit = cleanJenis === 'PENUGASAN';
 
-  if (String(tokenInput || '').trim().toUpperCase() !== validToken.toUpperCase()) {
+  if (!bypassTimeLimit && String(tokenInput || '').trim().toUpperCase() !== validToken.toUpperCase()) {
     return { status: 'error', message: 'Kode Token Ujian tidak valid!' };
   }
 
   const violationStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir);
-  if (violationStatus.isBlocked) {
+  if (!bypassTimeLimit && violationStatus.isBlocked) {
     return {
       status: 'blocked',
       message: `Akses ujian mata kuliah ${cleanMk} diblokir karena pelanggaran Anda (${violationStatus.count} kali) telah melebihi batas maksimal (${maxBlokir} kali). Anda tetap dapat mengikuti ujian pada mata kuliah lain.`
@@ -1022,33 +1024,40 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
     : [];
   const jadwalList = specificJadwal.length > 0 ? specificJadwal : allJadwal;
 
-  if (jadwalList.length === 0) {
+  if (!bypassTimeLimit && jadwalList.length === 0) {
     return { status: 'error', message: 'Jadwal ujian untuk mata kuliah dan kelas Anda belum diatur oleh Admin.' };
   }
 
   const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
-  const jadwal = jadwalList[0];
-  const tglStr = String(jadwal.TANGGAL).trim().slice(0, 10);
-  const mulaiStr = normalizeTimeHHmm(jadwal.WAKTU_MULAI, tz);
-  const selesaiStr = normalizeTimeHHmm(jadwal.WAKTU_SELESAI, tz);
+  let infoWaktu = 'Tanpa Batasan Waktu';
+  let remainingSeconds = 86400;
 
-  const now = new Date();
-  const startTime = new Date(`${tglStr}T${mulaiStr}:00+07:00`);
-  const endTime = new Date(`${tglStr}T${selesaiStr}:00+07:00`);
-  const infoWaktu = `${tglStr} Pukul ${mulaiStr} - ${selesaiStr} WIB`;
+  if (!bypassTimeLimit && jadwalList.length > 0) {
+    const jadwal = jadwalList[0];
+    const tglStr = String(jadwal.TANGGAL).trim().slice(0, 10);
+    const mulaiStr = normalizeTimeHHmm(jadwal.WAKTU_MULAI, tz);
+    const selesaiStr = normalizeTimeHHmm(jadwal.WAKTU_SELESAI, tz);
 
-  if (now < startTime) {
-    return {
-      status: 'before_time',
-      message: `Ujian baru akan dilaksanakan sesuai jadwal (${infoWaktu}).`
-    };
-  }
+    const now = new Date();
+    const startTime = new Date(`${tglStr}T${mulaiStr}:00+07:00`);
+    const endTime = new Date(`${tglStr}T${selesaiStr}:00+07:00`);
+    infoWaktu = `${tglStr} Pukul ${mulaiStr} - ${selesaiStr} WIB`;
 
-  if (now > endTime) {
-    return {
-      status: 'after_time',
-      message: `Waktu ujian telah berakhir (${infoWaktu}).`
-    };
+    if (now < startTime) {
+      return {
+        status: 'before_time',
+        message: `Ujian baru akan dilaksanakan sesuai jadwal (${infoWaktu}).`
+      };
+    }
+
+    if (now > endTime) {
+      return {
+        status: 'after_time',
+        message: `Waktu ujian telah berakhir (${infoWaktu}).`
+      };
+    }
+
+    remainingSeconds = Math.max(60, Math.floor((endTime.getTime() - now.getTime()) / 1000));
   }
 
   const allSoalMk = getSheetData('SOAL').filter(s => String(s.KODE_MK).trim().toUpperCase() === cleanMk);
@@ -1085,8 +1094,6 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
       OPTIONS: options
     };
   });
-
-  const remainingSeconds = Math.max(60, Math.floor((endTime.getTime() - now.getTime()) / 1000));
 
   return {
     status: 'ready',
@@ -1140,9 +1147,9 @@ function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOv
   };
 }
 
-// 4. SUBMIT JAWABAN & HITUNG SKOR OTOMATIS
+// 4. SUBMIT JAWABAN & HITUNG SKOR OTOMATIS (TANPA BATASAN WAKTU PENGIRIMAN)
 function submitExam(payload) {
-  const { npm, nama, kelas, kodeMk, jenisUjian, answers, pelanggaranCount, isBlocked } = payload;
+  const { npm, nama, kelas, kodeMk, jenisUjian, answers, pelanggaranCount, isBlocked } = payload || {};
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
   const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
     ? String(jenisUjian).trim().toUpperCase()
@@ -1233,6 +1240,7 @@ function submitExam(payload) {
   }
 
   return {
+    status: 'success',
     nilai: finalNilai,
     statusLulus: statusLulus,
     kkm: kkm,
